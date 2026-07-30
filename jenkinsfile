@@ -1,0 +1,87 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_IMAGE = "naveen93mm/novaloc93"
+        DOCKER_TAG   = "${BUILD_NUMBER}"
+        K8S_MASTER   = "13.235.19.39"   // VM3 private/public IP
+    }
+
+    stages {
+
+        stage('Clone Code From GIT') {
+            steps {
+                git branch: 'main',
+                    url: 'https://github.com/Naveen93mm/sample.git'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh "docker build -t ${DOCKER_IMAGE}:${DOCKER_TAG} ."
+            }
+        }
+
+        stage('Login to Docker Hub') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub',
+                    usernameVariable: 'USER',
+                    passwordVariable: 'PASS'
+                )]) {
+                    sh 'echo $PASS | docker login -u $USER --password-stdin'
+                }
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                sh "docker push ${DOCKER_IMAGE}:${DOCKER_TAG}"
+            }
+        }
+
+        stage('Deploy to Kubernetes (Master schedules on Worker)') {
+            steps {
+                sshagent(['vm-ssh-key']) {
+                    sh """
+                    ssh -o StrictHostKeyChecking=no ec2-user@${K8S_MASTER} '
+
+                    echo "Cleaning old deployment..."
+                    kubectl delete deployment novaloc93 --ignore-not-found=true --kubeconfig=/home/ec2-user/.kube/config
+                    kubectl delete service novaloc93 --ignore-not-found=true --kubeconfig=/home/ec2-user/.kube/config
+
+                    echo "Creating deployment..."
+                    kubectl create deployment novaloc93 \
+                      --image=${DOCKER_IMAGE}:${DOCKER_TAG} \
+                      --kubeconfig=/home/ec2-user/.kube/config
+
+                    echo "Exposing service..."
+                    kubectl expose deployment novaloc93 \
+                      --type=NodePort \
+                      --port=80 \
+                      --target-port=80 \
+                      --kubeconfig=/home/ec2-user/.kube/config
+
+                    sleep 30
+
+                    echo "Pod status (should be running on the worker node):"
+                    kubectl get pods -o wide --kubeconfig=/home/ec2-user/.kube/config
+
+                    echo "Service / NodePort:"
+                    kubectl get svc novaloc93 --kubeconfig=/home/ec2-user/.kube/config
+                    '
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "SUCCESS: App Deployed on K8s worker. Check pod IP + NodePort above."
+        }
+        failure {
+            echo "FAILED: Check console logs."
+        }
+    }
+}
