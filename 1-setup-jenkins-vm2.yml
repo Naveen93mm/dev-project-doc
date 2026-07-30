@@ -1,0 +1,264 @@
+# Run this FROM VM1 -> targets VM2 (jenkins group) over SSH via Ansible
+- name: Setup Jenkins + Docker + node_exporter on VM2
+  hosts: jenkins
+  become: yes
+
+  vars:
+    jenkins_port: 8080
+
+  tasks:
+    # ============================================================
+    # CLEANUP - remove any old Jenkins/Docker/node_exporter first
+    # ============================================================
+    - name: Stop Jenkins if running
+      service:
+        name: jenkins
+        state: stopped
+      ignore_errors: yes
+
+    - name: Stop Docker if running
+      service:
+        name: docker
+        state: stopped
+      ignore_errors: yes
+
+    - name: Stop node_exporter if running
+      service:
+        name: node_exporter
+        state: stopped
+      ignore_errors: yes
+
+    - name: Remove Jenkins package
+      dnf:
+        name: jenkins
+        state: absent
+      ignore_errors: yes
+
+    - name: Remove Docker package
+      dnf:
+        name: docker
+        state: absent
+      ignore_errors: yes
+
+    - name: Remove old Jenkins data/config
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/jenkins
+        - /var/cache/jenkins
+        - /var/log/jenkins
+        - /etc/sysconfig/jenkins
+        - /etc/yum.repos.d/jenkins.repo
+
+    - name: Remove old Docker data
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/docker
+        - /etc/docker
+
+    - name: Remove old node_exporter
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/node_exporter
+        - /etc/systemd/system/node_exporter.service
+
+    - name: Reload systemd after cleanup
+      systemd:
+        daemon_reload: yes
+
+    # ============================================================
+    # SWAP - Jenkins fails to start on small RAM instances (1GB)
+    # without this. Safe to re-run (checks if swapfile exists).
+    # ============================================================
+    - name: Check if swapfile already exists
+      stat:
+        path: /swapfile
+      register: swap_file_check
+
+    - name: Create 2GB swapfile
+      command: dd if=/dev/zero of=/swapfile bs=1M count=2048
+      when: not swap_file_check.stat.exists
+
+    - name: Set swapfile permissions
+      file:
+        path: /swapfile
+        mode: '0600'
+      when: not swap_file_check.stat.exists
+
+    - name: Format swapfile
+      command: mkswap /swapfile
+      when: not swap_file_check.stat.exists
+
+    - name: Enable swap
+      command: swapon /swapfile
+      when: not swap_file_check.stat.exists
+
+    - name: Persist swap in fstab
+      lineinfile:
+        path: /etc/fstab
+        line: '/swapfile swap swap defaults 0 0'
+        state: present
+
+    - name: Show memory + swap status
+      command: free -h
+      register: mem_status
+
+    - name: Print memory status
+      debug:
+        msg: "{{ mem_status.stdout_lines }}"
+
+    # ============================================================
+    # FRESH INSTALL
+    # ============================================================
+    - name: Update packages
+      dnf:
+        name: "*"
+        state: latest
+
+    - name: Install Java 21 (Jenkins requires Java 21+)
+      dnf:
+        name: java-21-amazon-corretto
+        state: present
+
+    - name: Remove old Java 17 if present (avoid version conflicts)
+      dnf:
+        name: java-17-amazon-corretto
+        state: absent
+      ignore_errors: yes
+
+    - name: Install Git
+      dnf:
+        name: git
+        state: present
+
+    - name: Install Docker
+      dnf:
+        name: docker
+        state: present
+
+    - name: Start Docker
+      service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Add Jenkins repo
+      get_url:
+        url: https://pkg.jenkins.io/redhat-stable/jenkins.repo
+        dest: /etc/yum.repos.d/jenkins.repo
+
+    - name: Import Jenkins key
+      rpm_key:
+        key: https://pkg.jenkins.io/redhat-stable/jenkins.io.key
+
+    - name: Install Jenkins
+      dnf:
+        name: jenkins
+        state: present
+
+    - name: Start Jenkins
+      service:
+        name: jenkins
+        state: started
+        enabled: true
+      register: jenkins_start_result
+      ignore_errors: yes
+      retries: 3
+      delay: 15
+
+    - name: If Jenkins failed to start, grab the journal log
+      shell: journalctl -xeu jenkins.service --no-pager | tail -60
+      register: jenkins_journal
+      when: jenkins_start_result is failed
+
+    - name: Print Jenkins failure log (if any)
+      debug:
+        msg: "{{ jenkins_journal.stdout_lines }}"
+      when: jenkins_start_result is failed
+
+    - name: Fail the play clearly if Jenkins really didn't start
+      fail:
+        msg: "Jenkins service failed to start. See journal log above for the real error."
+      when: jenkins_start_result is failed
+
+    - name: Add Jenkins user to docker group
+      user:
+        name: jenkins
+        groups: docker
+        append: yes
+
+    - name: Restart Jenkins (pick up docker group)
+      service:
+        name: jenkins
+        state: restarted
+
+    - name: Wait for Jenkins port
+      wait_for:
+        port: "{{ jenkins_port }}"
+        delay: 10
+        timeout: 120
+
+    - name: Get Jenkins initial admin password
+      shell: cat /var/lib/jenkins/secrets/initialAdminPassword
+      register: jenkins_pass
+
+    - name: Save password to a file on VM2 (temp)
+      copy:
+        content: "{{ jenkins_pass.stdout }}"
+        dest: /tmp/jenkins_initial_password.txt
+
+    - name: Fetch Jenkins password file back to VM1
+      fetch:
+        src: /tmp/jenkins_initial_password.txt
+        dest: /home/ec2-user/jenkins_initial_password.txt
+        flat: yes
+
+    - name: Print Jenkins Admin Password (visible on VM1 terminal)
+      debug:
+        msg: "===== JENKINS FIRST-TIME LOGIN PASSWORD (VM2): {{ jenkins_pass.stdout }} ====="
+
+    # ---------- node_exporter so VM1 Prometheus can monitor VM2 ----------
+    - name: Download node_exporter
+      get_url:
+        url: https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz
+        dest: /tmp/node_exporter.tar.gz
+
+    - name: Extract node_exporter
+      unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Move node_exporter binary
+      copy:
+        src: /tmp/node_exporter-1.8.2.linux-amd64/node_exporter
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create node_exporter systemd service
+      copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+
+          [Service]
+          ExecStart=/usr/local/bin/node_exporter
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start node_exporter
+      systemd:
+        daemon_reload: yes
+        name: node_exporter
+        state: started
+        enabled: yes

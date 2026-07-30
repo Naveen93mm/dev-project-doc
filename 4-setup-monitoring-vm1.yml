@@ -1,0 +1,116 @@
+# Run this ON VM1 itself (hosts: localhost) - sets up Prometheus + Grafana
+# Prometheus is configured to scrape node_exporter on VM2, VM3, VM4
+- name: Install Prometheus & Grafana on VM1, monitor all 4 VMs
+  hosts: localhost
+  connection: local
+  become: yes
+
+  vars:
+    # Fill these with PRIVATE IPs of VM2, VM3, VM4
+    jenkins_ip: "3.110.97.236"
+    master_ip: "65.0.68.101"
+    worker_ip: "3.110.63.182"
+
+  tasks:
+    - name: Install Docker
+      dnf:
+        name: docker
+        state: present
+
+    - name: Start Docker
+      service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create prometheus config dir
+      file:
+        path: /opt/prometheus
+        state: directory
+
+    - name: Write prometheus.yml (scrapes VM1 + VM2 + VM3 + VM4)
+      copy:
+        dest: /opt/prometheus/prometheus.yml
+        content: |
+          global:
+            scrape_interval: 15s
+
+          scrape_configs:
+            - job_name: 'vm1_self'
+              static_configs:
+                - targets: ['localhost:9090']
+
+            - job_name: 'vm1_node'
+              static_configs:
+                - targets: ['localhost:9100']
+
+            - job_name: 'vm2_jenkins'
+              static_configs:
+                - targets: ['{{ jenkins_ip }}:9100']
+
+            - job_name: 'vm3_master'
+              static_configs:
+                - targets: ['{{ master_ip }}:9100']
+
+            - job_name: 'vm4_worker'
+              static_configs:
+                - targets: ['{{ worker_ip }}:9100']
+
+    # node_exporter on VM1 itself too, so vm1_node target above works
+    - name: Download node_exporter (VM1)
+      get_url:
+        url: https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz
+        dest: /tmp/node_exporter.tar.gz
+
+    - name: Extract node_exporter
+      unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Move node_exporter binary
+      copy:
+        src: /tmp/node_exporter-1.8.2.linux-amd64/node_exporter
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create node_exporter service
+      copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+          [Service]
+          ExecStart=/usr/local/bin/node_exporter
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start node_exporter
+      systemd:
+        daemon_reload: yes
+        name: node_exporter
+        state: started
+        enabled: yes
+
+    - name: Run Prometheus container
+      docker_container:
+        name: prometheus
+        image: prom/prometheus
+        state: started
+        restart_policy: always
+        ports:
+          - "9090:9090"
+        volumes:
+          - /opt/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+
+    - name: Run Grafana container
+      docker_container:
+        name: grafana
+        image: grafana/grafana
+        state: started
+        restart_policy: always
+        ports:
+          - "3000:3000"
