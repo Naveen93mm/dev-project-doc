@@ -58,7 +58,7 @@ flowchart LR
 | 30000–32767 | VM4 | Application (NodePort) |
 
 Open SSH and the web interfaces only to your own IP. Keep the other cluster and metrics ports inside the VPC.
-
+For our need we use All Traffic 
 ## Setup
 
 ### 1. Install Ansible on VM1
