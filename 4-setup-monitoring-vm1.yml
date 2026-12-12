@@ -6,10 +6,10 @@
   become: yes
 
   vars:
-    # Fill these with PRIVATE IPs of VM2, VM3, VM4
-    jenkins_ip: "3.110.97.236"
-    master_ip: "65.0.68.101"
-    worker_ip: "3.110.63.182"
+    # IPs are read automatically from hosts.ini (run with: -i hosts.ini)
+    jenkins_ip: "{{ groups['jenkins'][0] }}"
+    master_ip: "{{ groups['master'][0] }}"
+    worker_ip: "{{ groups['worker'][0] }}"
 
   tasks:
     - name: Install Docker
